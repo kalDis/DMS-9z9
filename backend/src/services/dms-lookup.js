@@ -28,10 +28,27 @@ async function lookupProduct(businessIds, value, win) {
   return { found: false, value, window: win, note: 'No product with that code/name had activity in this period.' };
 }
 
-// A single order by tracking number, with its courier scan history and any issue.
-async function lookupOrder(businessIds, tracking) {
-  const o = (await query(`SELECT id, tracking_number, customer_name, phone, city, product, item_names, status, courier, order_date, pickup_date, delivered_date, amount FROM orders WHERE tracking_number = $1 AND business_id IN (${inClause(businessIds, 2)}) ORDER BY id DESC LIMIT 1`, [tracking, ...businessIds])).rows[0];
-  if (!o) return { found: false, tracking };
+// An order by tracking number — one (with scan history + issue), or several at once
+// (comma/space/newline-separated), returned as a compact list for comparison.
+const ORDER_COLS = 'id, tracking_number, customer_name, phone, city, product, item_codes, item_names, salesperson, status, courier, order_date, pickup_date, delivered_date, amount';
+async function lookupOrder(businessIds, trackingRaw) {
+  const trackings = String(trackingRaw || '').split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  if (!trackings.length) return { found: false };
+  const tph = trackings.map((_, i) => `$${i + 1}`).join(',');
+  const bph = businessIds.map((_, i) => `$${trackings.length + 1 + i}`).join(',');
+  const rows = (await query(`SELECT ${ORDER_COLS} FROM orders WHERE tracking_number IN (${tph}) AND business_id IN (${bph}) ORDER BY id DESC`, [...trackings, ...businessIds])).rows;
+
+  if (trackings.length > 1) { // compact comparison list
+    const found = new Set(rows.map(r => String(r.tracking_number).toUpperCase()));
+    return {
+      found: true, count: rows.length,
+      missing: trackings.filter(t => !found.has(t.toUpperCase())),
+      orders: rows.map(o => ({ tracking: o.tracking_number, status: o.status, product: o.product, item_codes: o.item_codes, item_names: o.item_names, salesperson: o.salesperson, courier: o.courier, order_date: o.order_date })),
+    };
+  }
+
+  const o = rows[0];
+  if (!o) return { found: false, tracking: trackings[0] };
   let delivery_branch = null;
   try { delivery_branch = (await query('SELECT delivery_branch FROM orders WHERE id = $1', [o.id])).rows[0]?.delivery_branch || null; } catch { /* column absent */ }
   const scans = (await query('SELECT status_code, status_text, location, status_date FROM delivery_statuses WHERE order_id = $1 ORDER BY status_date', [o.id])).rows
@@ -39,7 +56,7 @@ async function lookupOrder(businessIds, tracking) {
   const issue = (await query("SELECT reason, status, created_at FROM delivery_issues WHERE order_id = $1 ORDER BY id DESC LIMIT 1", [o.id])).rows[0] || null;
   return {
     found: true,
-    order: { tracking: o.tracking_number, status: o.status, courier: o.courier, customer: o.customer_name, phone: o.phone, city: o.city, product: o.product || o.item_names, delivery_branch, order_date: o.order_date, pickup_date: o.pickup_date, delivered_date: o.delivered_date, amount: o.amount },
+    order: { tracking: o.tracking_number, status: o.status, courier: o.courier, customer: o.customer_name, phone: o.phone, city: o.city, product: o.product || o.item_names, item_codes: o.item_codes, item_names: o.item_names, salesperson: o.salesperson, delivery_branch, order_date: o.order_date, pickup_date: o.pickup_date, delivered_date: o.delivered_date, amount: o.amount },
     scans, issue,
   };
 }
