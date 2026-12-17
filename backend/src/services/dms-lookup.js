@@ -32,11 +32,13 @@ async function lookupProduct(businessIds, value, win) {
 // (comma/space/newline-separated), returned as a compact list for comparison.
 const ORDER_COLS = 'id, tracking_number, customer_name, phone, city, product, item_codes, item_names, salesperson, status, courier, order_date, pickup_date, delivered_date, amount';
 async function lookupOrder(businessIds, trackingRaw) {
-  const trackings = String(trackingRaw || '').split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  // Normalise to UPPER — DMS stores tracking numbers uppercase, but Kyshoo codes are
+  // routinely pasted lowercase (9z9ky…). Match case-insensitively so they still resolve.
+  const trackings = String(trackingRaw || '').split(/[\s,]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
   if (!trackings.length) return { found: false };
   const tph = trackings.map((_, i) => `$${i + 1}`).join(',');
   const bph = businessIds.map((_, i) => `$${trackings.length + 1 + i}`).join(',');
-  const rows = (await query(`SELECT ${ORDER_COLS} FROM orders WHERE tracking_number IN (${tph}) AND business_id IN (${bph}) ORDER BY id DESC`, [...trackings, ...businessIds])).rows;
+  const rows = (await query(`SELECT ${ORDER_COLS} FROM orders WHERE UPPER(tracking_number) IN (${tph}) AND business_id IN (${bph}) ORDER BY id DESC`, [...trackings, ...businessIds])).rows;
 
   if (trackings.length > 1) { // compact comparison list
     const found = new Set(rows.map(r => String(r.tracking_number).toUpperCase()));
