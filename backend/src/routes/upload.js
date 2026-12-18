@@ -143,31 +143,49 @@ function courierForTracking(tn, fallback, rowValue) {
   return fallback;
 }
 
+// Coerce a spreadsheet cell to a number for a numeric DB column. Source reports often carry
+// amounts as text with a leading apostrophe ('-13550), thousands commas (1,840) or a currency
+// prefix (Rs 2000) — a raw string like that makes Postgres reject the whole import with
+// "invalid input syntax for type numeric". Strip everything but digits/dot/minus; blank/garbage → null.
+function toNum(v) {
+  if (v == null) return null;
+  const s = String(v).replace(/[^0-9.\-]/g, '').trim();
+  if (s === '' || s === '-' || s === '.' || isNaN(Number(s))) return null;
+  return Number(s);
+}
+function toInt(v) { const n = toNum(v); return n == null ? null : Math.trunc(n); }
+
 router.post('/import-orders', authenticate, requireRole('admin','issue_handler'), async (req, res) => {
   try {
     const { business_id, rows, courier = 'unknown' } = req.body;
     if (!business_id || !rows?.length) return res.status(400).json({ error: 'Missing data' });
     let inserted = 0, updated = 0;
     const newOrderIds = [];      // new orders whose courier ended as 'unknown' (for API auto-detect)
+    const failed = [];           // rows that errored — skipped, never aborts the whole import
     for (const r of rows) {
       r.tracking_number = String(r.tracking_number||'').trim().toUpperCase();
-      const rowCourier = courierForTracking(r.tracking_number, courier, r.courier);
-      const exists = (await query('SELECT id FROM orders WHERE business_id = $1 AND UPPER(tracking_number) = UPPER($2)', [business_id, r.tracking_number])).rows[0];
-      if (exists) {
-        await query(`UPDATE orders SET customer_name=COALESCE(NULLIF($1,''),customer_name), phone=COALESCE(NULLIF($2,''),phone), amount=COALESCE($3,amount), item_codes=COALESCE(NULLIF($4,''),item_codes), item_names=COALESCE(NULLIF($5,''),item_names), payment_status=COALESCE(NULLIF($6,''),payment_status), order_status=COALESCE(NULLIF($7,''),order_status), salesperson=COALESCE(NULLIF($8,''),salesperson), order_handler=COALESCE(NULLIF($9,''),order_handler), commission=COALESCE($10,commission), num_items=COALESCE($11,num_items), product=COALESCE(NULLIF($14,''),NULLIF(product,''),NULLIF($5,''),product), updated_at=NOW() WHERE business_id=$12 AND UPPER(tracking_number)=UPPER($13)`,
-          [r.customer_name, r.phone, r.amount||null, r.item_codes, r.item_names, r.payment_status, r.order_status, r.salesperson, r.order_handler, r.commission||null, r.num_items||null, business_id, r.tracking_number, r.product||'']);
-        updated++;
-      } else {
-        const inserted_row = (await query(`INSERT INTO orders (business_id, tracking_number, customer_name, phone, address, product, salesperson, branch, status, order_date, order_id, amount, item_codes, item_names, payment_status, order_status, order_handler, commission, num_items, courier) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'New',$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING id`,
-          [business_id, r.tracking_number, r.customer_name||'', r.phone||'', r.address||'', r.product||r.item_names||'', r.salesperson||'', r.branch||'', r.order_date||null, r.order_id||null, r.amount||null, r.item_codes||null, r.item_names||null, r.payment_status||null, r.order_status||null, r.order_handler||null, r.commission||null, r.num_items||null, rowCourier])).rows[0];
-        if (inserted_row && rowCourier === 'unknown') newOrderIds.push(inserted_row.id);
-        inserted++;
+      try {
+        const amount = toNum(r.amount), commission = toNum(r.commission), numItems = toInt(r.num_items), orderId = toInt(r.order_id);
+        const rowCourier = courierForTracking(r.tracking_number, courier, r.courier);
+        const exists = (await query('SELECT id FROM orders WHERE business_id = $1 AND UPPER(tracking_number) = UPPER($2)', [business_id, r.tracking_number])).rows[0];
+        if (exists) {
+          await query(`UPDATE orders SET customer_name=COALESCE(NULLIF($1,''),customer_name), phone=COALESCE(NULLIF($2,''),phone), amount=COALESCE($3,amount), item_codes=COALESCE(NULLIF($4,''),item_codes), item_names=COALESCE(NULLIF($5,''),item_names), payment_status=COALESCE(NULLIF($6,''),payment_status), order_status=COALESCE(NULLIF($7,''),order_status), salesperson=COALESCE(NULLIF($8,''),salesperson), order_handler=COALESCE(NULLIF($9,''),order_handler), commission=COALESCE($10,commission), num_items=COALESCE($11,num_items), product=COALESCE(NULLIF($14,''),NULLIF(product,''),NULLIF($5,''),product), updated_at=NOW() WHERE business_id=$12 AND UPPER(tracking_number)=UPPER($13)`,
+            [r.customer_name, r.phone, amount, r.item_codes, r.item_names, r.payment_status, r.order_status, r.salesperson, r.order_handler, commission, numItems, business_id, r.tracking_number, r.product||'']);
+          updated++;
+        } else {
+          const inserted_row = (await query(`INSERT INTO orders (business_id, tracking_number, customer_name, phone, address, product, salesperson, branch, status, order_date, order_id, amount, item_codes, item_names, payment_status, order_status, order_handler, commission, num_items, courier) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'New',$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING id`,
+            [business_id, r.tracking_number, r.customer_name||'', r.phone||'', r.address||'', r.product||r.item_names||'', r.salesperson||'', r.branch||'', r.order_date||null, orderId, amount, r.item_codes||null, r.item_names||null, r.payment_status||null, r.order_status||null, r.order_handler||null, commission, numItems, rowCourier])).rows[0];
+          if (inserted_row && rowCourier === 'unknown') newOrderIds.push(inserted_row.id);
+          inserted++;
+        }
+      } catch (e) {
+        failed.push({ tracking: r.tracking_number || '(blank)', error: e.message });
       }
     }
     const bizName = (await query('SELECT name FROM businesses WHERE id=$1', [business_id])).rows[0]?.name||'';
-    await query('INSERT INTO audit_logs (user_id,user_name,action,business_name) VALUES ($1,$2,$3,$4)', [req.user.id, req.user.name, `Uploaded orders: ${inserted} new, ${updated} updated`, bizName]);
+    await query('INSERT INTO audit_logs (user_id,user_name,action,business_name) VALUES ($1,$2,$3,$4)', [req.user.id, req.user.name, `Uploaded orders: ${inserted} new, ${updated} updated${failed.length ? `, ${failed.length} failed` : ''}`, bizName]);
     // Only orders left as 'unknown' (prefix unrecognised AND user didn't pick a courier) need API detection
-    res.json({ inserted, updated, unknown_ids: newOrderIds });
+    res.json({ inserted, updated, unknown_ids: newOrderIds, failed });
   } catch (err) { console.error(err); res.status(500).json({ error: 'Import failed' }); }
 });
 
@@ -196,23 +214,29 @@ router.post('/import-delivery', authenticate, requireRole('admin','issue_handler
     const { business_id, rows, delivery_status, create_unmatched } = req.body;
     if (!business_id || !rows?.length) return res.status(400).json({ error: 'Missing data' });
     let updated = 0, created = 0, skipped = 0;
+    const failed = [];           // rows that errored — skipped, never aborts the whole import
     for (const r of rows) {
       r.tracking_number = String(r.tracking_number||'').trim().toUpperCase();
-      const exists = (await query('SELECT id FROM orders WHERE business_id=$1 AND UPPER(tracking_number)=UPPER($2)', [business_id, r.tracking_number])).rows[0];
-      if (exists) {
-        await query(`UPDATE orders SET status=CASE WHEN status='New' OR status='Waiting' THEN $1 ELSE status END, customer_name=COALESCE(NULLIF($2,''),customer_name), phone=COALESCE(NULLIF($3,''),phone), address=COALESCE(NULLIF($4,''),address), product=COALESCE(NULLIF($5,''),product), city=COALESCE(NULLIF($6,''),city), pieces=COALESCE($7,pieces), weight=COALESCE(NULLIF($8,''),weight), amount=COALESCE($9,amount), exchange=COALESCE(NULLIF($10,''),exchange), reference=COALESCE(NULLIF($11,''),reference), remark=COALESCE(NULLIF($12,''),remark), salesperson=COALESCE(NULLIF($13,''),salesperson), dispatched_at=CASE WHEN $1='Dispatched' THEN COALESCE(dispatched_at,NOW()) ELSE dispatched_at END, updated_at=NOW() WHERE business_id=$14 AND UPPER(tracking_number)=UPPER($15)`,
-          [delivery_status, r.customer_name, r.phone, r.address, r.product, r.city, r.pieces||null, r.weight, r.amount||null, r.exchange, r.reference, r.remark, r.salesperson, business_id, r.tracking_number]);
-        updated++;
-      } else if (create_unmatched) {
-        await query(`INSERT INTO orders (business_id,tracking_number,customer_name,phone,address,product,salesperson,branch,city,status,pieces,weight,amount,exchange,reference,remark,dispatched_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
-          [business_id, r.tracking_number, r.customer_name||'', r.phone||'', r.address||'', r.product||'', r.salesperson||'', r.city||'', r.city||'', delivery_status, r.pieces||null, r.weight||null, r.amount||null, r.exchange||null, r.reference||null, r.remark||null, delivery_status==='Dispatched'?new Date().toISOString():null]);
-        created++;
-      } else { skipped++; }
+      try {
+        const amount = toNum(r.amount), pieces = toInt(r.pieces);
+        const exists = (await query('SELECT id FROM orders WHERE business_id=$1 AND UPPER(tracking_number)=UPPER($2)', [business_id, r.tracking_number])).rows[0];
+        if (exists) {
+          await query(`UPDATE orders SET status=CASE WHEN status='New' OR status='Waiting' THEN $1 ELSE status END, customer_name=COALESCE(NULLIF($2,''),customer_name), phone=COALESCE(NULLIF($3,''),phone), address=COALESCE(NULLIF($4,''),address), product=COALESCE(NULLIF($5,''),product), city=COALESCE(NULLIF($6,''),city), pieces=COALESCE($7,pieces), weight=COALESCE(NULLIF($8,''),weight), amount=COALESCE($9,amount), exchange=COALESCE(NULLIF($10,''),exchange), reference=COALESCE(NULLIF($11,''),reference), remark=COALESCE(NULLIF($12,''),remark), salesperson=COALESCE(NULLIF($13,''),salesperson), dispatched_at=CASE WHEN $1='Dispatched' THEN COALESCE(dispatched_at,NOW()) ELSE dispatched_at END, updated_at=NOW() WHERE business_id=$14 AND UPPER(tracking_number)=UPPER($15)`,
+            [delivery_status, r.customer_name, r.phone, r.address, r.product, r.city, pieces, r.weight, amount, r.exchange, r.reference, r.remark, r.salesperson, business_id, r.tracking_number]);
+          updated++;
+        } else if (create_unmatched) {
+          await query(`INSERT INTO orders (business_id,tracking_number,customer_name,phone,address,product,salesperson,branch,city,status,pieces,weight,amount,exchange,reference,remark,dispatched_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+            [business_id, r.tracking_number, r.customer_name||'', r.phone||'', r.address||'', r.product||'', r.salesperson||'', r.city||'', r.city||'', delivery_status, pieces, r.weight||null, amount, r.exchange||null, r.reference||null, r.remark||null, delivery_status==='Dispatched'?new Date().toISOString():null]);
+          created++;
+        } else { skipped++; }
+      } catch (e) {
+        failed.push({ tracking: r.tracking_number || '(blank)', error: e.message });
+      }
     }
     const bizName = (await query('SELECT name FROM businesses WHERE id=$1', [business_id])).rows[0]?.name||'';
     await query('INSERT INTO audit_logs (user_id,user_name,action,business_name) VALUES ($1,$2,$3,$4)',
-      [req.user.id, req.user.name, `Delivery update (${delivery_status}): ${updated} updated, ${created} created, ${skipped} skipped`, bizName]);
-    res.json({ updated, created, skipped });
+      [req.user.id, req.user.name, `Delivery update (${delivery_status}): ${updated} updated, ${created} created, ${skipped} skipped${failed.length ? `, ${failed.length} failed` : ''}`, bizName]);
+    res.json({ updated, created, skipped, failed });
   } catch (err) { console.error(err); res.status(500).json({ error: 'Import failed' }); }
 });
 

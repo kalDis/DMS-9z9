@@ -483,7 +483,7 @@ export default function UploadModal({ type, onClose, onComplete }: UploadModalPr
                 <div className="text-lg font-bold mb-4" style={{ color: '#10B981' }}>
                   {isOrders ? 'Orders Uploaded' : 'Delivery Data Updated'}
                 </div>
-                <div className={`grid ${isOrders ? 'grid-cols-2' : 'grid-cols-3'} gap-3`}>
+                <div className={`grid ${result.failed?.length ? 'grid-cols-3' : (isOrders ? 'grid-cols-2' : 'grid-cols-3')} gap-3`}>
                   {isOrders ? (
                     <>
                       <div className="rounded-lg p-3" style={{ background: '#080D1A', border: '1px solid #1A2940' }}>
@@ -494,6 +494,12 @@ export default function UploadModal({ type, onClose, onComplete }: UploadModalPr
                         <div className="mono text-xl font-bold" style={{ color: '#00E5FF' }}>{result.updated}</div>
                         <div className="text-[10px] uppercase mt-1" style={{ color: '#4A6080' }}>Updated</div>
                       </div>
+                      {result.failed?.length ? (
+                        <div className="rounded-lg p-3" style={{ background: '#080D1A', border: '1px solid rgba(239,68,68,.3)' }}>
+                          <div className="mono text-xl font-bold" style={{ color: '#EF4444' }}>{result.failed.length}</div>
+                          <div className="text-[10px] uppercase mt-1" style={{ color: '#4A6080' }}>Failed</div>
+                        </div>
+                      ) : null}
                     </>
                   ) : (
                     <>
@@ -513,6 +519,21 @@ export default function UploadModal({ type, onClose, onComplete }: UploadModalPr
                   )}
                 </div>
               </div>
+
+              {result.failed?.length ? (
+                <div className="rounded-lg p-3 mb-2 text-left" style={{ background: 'rgba(239,68,68,.06)', border: '1px solid rgba(239,68,68,.25)' }}>
+                  <div className="text-[11px] font-semibold mb-1" style={{ color: '#EF4444' }}>
+                    {result.failed.length} row{result.failed.length > 1 ? 's' : ''} skipped — fix in the source file and re-upload:
+                  </div>
+                  <div className="max-h-28 overflow-y-auto space-y-1">
+                    {result.failed.map((f: any, i: number) => (
+                      <div key={i} className="text-[10px] mono" style={{ color: '#9CA3AF' }}>
+                        <span style={{ color: '#EF4444' }}>{f.tracking}</span> — {f.error}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
 
               {type === 'delivery' && sheets.length > 1 && (
                 <button onClick={() => { setStep('sheets'); setPreviewData(null); setResult(null); }}
